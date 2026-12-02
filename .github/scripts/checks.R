@@ -562,6 +562,61 @@ r <- if (!capabilities("png")) TRUE else tryCatch({
 }, error = function(e) conditionMessage(e))
 if (isTRUE(r)) pass("plot capture: failed copy closes its device, current device kept") else fail("plot capture device leak:", r)
 
+# --- 15d. A copy that fails once is tried again (issue #31) ---
+r <- if (!capabilities("png")) TRUE else tryCatch({
+  flaky <- new.env(); flaky$left <- 1L
+  registerS3method("drawDetails", "ci_once", function(x, recording) {
+    if (flaky$left > 0L) { flaky$left <- flaky$left - 1L; stop("half-drawn pane (simulated)") }
+    grid::grid.rect()
+  }, envir = asNamespace("grid"))
+  grDevices::pdf(NULL); grDevices::dev.control("enable")
+  screen <- grDevices::dev.cur()
+  grid::grid.newpage(); flaky$left <- 0L; grid::grid.draw(grid::grob(cl = "ci_once"))
+  before <- grDevices::dev.list()
+  flaky$left <- 1L
+  f <- tempfile(fileext = ".png")
+  env$copy_screen_plot(grDevices::png, f, width = 300, height = 200)
+  ok1 <- file.exists(f) && file.info(f)$size > 100 && flaky$left == 0L &&
+    identical(grDevices::dev.list(), before) && grDevices::dev.cur() == screen
+  # Failing both times still gives up cleanly
+  flaky$left <- 2L
+  failed <- inherits(tryCatch(env$copy_screen_plot(grDevices::png, tempfile(fileext = ".png"),
+                                                   width = 300, height = 200),
+                              error = function(e) e), "error")
+  ok2 <- failed && identical(grDevices::dev.list(), before) && grDevices::dev.cur() == screen
+  grDevices::dev.off(screen)
+  ok1 && ok2
+}, error = function(e) conditionMessage(e))
+if (isTRUE(r)) pass("plot capture: a failed copy is retried once, devices kept") else fail("plot capture retry:", r)
+
+# --- 15e. With auto-send off a plot is not copied, only announced (issue #31) ---
+r <- if (!capabilities("png") || !requireNamespace("base64enc", quietly = TRUE)) "skip" else tryCatch({
+  env$base64encode <- base64enc::base64encode
+  real_load <- env$load_claude_settings; real_copy <- env$copy_screen_plot
+  copies <- 0L
+  env$copy_screen_plot <- function(...) { copies <<- copies + 1L; real_copy(...) }
+  env$load_claude_settings <- function() list(plot_auto = FALSE)
+  run_settings <- list(print_to_console = FALSE, log_to_file = FALSE, log_file_path = "",
+                       plot_auto = FALSE)
+  env$use_offscreen_device()
+  off <- env$execute_code_in_session("plot(1:3)", run_settings, agent_id = "ci")
+  copies_off <- copies
+  asked <- env$execute_code_in_session("plot(3:1)", run_settings, agent_id = "ci", want_plot = TRUE)
+  env$restore_screen_device()
+  env$load_claude_settings <- real_load; env$copy_screen_plot <- real_copy
+  good <- copies_off == 0L && isTRUE(off$plot_available) && is.null(off[["plot"]]) &&
+    grepl("execute_r_with_plot", off$output, fixed = TRUE) &&
+    copies == 1L && !is.null(asked$plot$data) && is.null(asked$plot_available)
+  if (good) TRUE else sprintf("copies %d then %d; off: available=%s output=%s; asked: plot=%s",
+                              copies_off, copies, format(off$plot_available), format(off$output),
+                              format(!is.null(asked$plot$data)))
+}, error = function(e) conditionMessage(e))
+if (identical(r, "skip")) {
+  pass("plot auto-send off: skipped (needs png and base64enc)")
+} else if (isTRUE(r)) {
+  pass("plot auto-send off: no copy, agent told; execute_r_with_plot still copies")
+} else fail("plot auto-send off:", r)
+
 # --- 16. Editor tools: save-to-disk, line-count change, focus guard ---
 r <- tryCatch({
   f <- file.path(tempdir(), "clauder_edit_ci.R")

@@ -335,6 +335,22 @@ copy_plot_to_file <- function(device, filename, ...) {
   invisible(filename)
 }
 
+# RStudio finishes drawing a new plot into the Plots pane after the code that
+# made it has returned. A copy taken at once can catch the pane half-drawn and
+# fail with "no applicable method for 'depth' applied to an object of class
+# NULL" (issue #31: 6 of 24 immediate copies failed, none after a 0.75 s
+# wait). So in RStudio give the pane a moment first, and anywhere, if a copy
+# still fails, wait and try once more before giving up.
+PLOT_SETTLE_S <- 0.5
+
+copy_screen_plot <- function(device, filename, ...) {
+  if (identical(names(grDevices::dev.cur()), "RStudioGD")) Sys.sleep(PLOT_SETTLE_S)
+  tryCatch(copy_plot_to_file(device, filename, ...), error = function(e) {
+    Sys.sleep(PLOT_SETTLE_S)
+    copy_plot_to_file(device, filename, ...)
+  })
+}
+
 # --- Agent History Environment ---
 # Package-level environment for tracking per-agent execution history.
 .claude_history_env <- new.env(parent = emptyenv())
@@ -1769,8 +1785,16 @@ execute_code_in_session <- function(code, settings = NULL, agent_id = NULL,
 
     # --- AFTER eval: only capture if a NEW plot was actually created ---
     captured_plot <- FALSE
+    plot_withheld <- FALSE  # a plot was drawn but not copied, because it is not being sent
     plot_data <- NULL
     plot_mime <- "image/png"
+
+    # want_plot = TRUE is execute_r_with_plot asking explicitly, and always
+    # wins. Otherwise the session's plot_auto setting decides. It is settled
+    # before capture: copying a plot that will not be sent cost time and, in
+    # RStudio, could disturb the Plots pane (issue #31).
+    send_plot <- isTRUE(want_plot) ||
+      isTRUE(tryCatch(load_claude_settings()$plot_auto, error = function(e) TRUE))
 
     tryCatch({
       # For ggplot objects: capture only if the object was actually shown.
@@ -1778,7 +1802,9 @@ execute_code_in_session <- function(code, settings = NULL, agent_id = NULL,
       # alone sent the agent an image the user never saw in the Plots pane.
       # A printed plot (print(p), or a plot drawn inside a function) reaches
       # the device instead and is picked up by the device check below.
-      if (isTRUE(result$visible) && inherits(result$value, "ggplot")) {
+      if (isTRUE(result$visible) && inherits(result$value, "ggplot") && !send_plot) {
+        plot_withheld <- TRUE
+      } else if (isTRUE(result$visible) && inherits(result$value, "ggplot")) {
         # Try PNG first (sharp lines/text, often smaller for plots)
         tryCatch({
           ggsave(plot_file_png, result$value,
@@ -1831,10 +1857,12 @@ execute_code_in_session <- function(code, settings = NULL, agent_id = NULL,
             !identical(current_plot, baseline_plot)
         }
 
-        if (new_plot_exists) {
+        if (new_plot_exists && !send_plot) {
+          plot_withheld <- TRUE
+        } else if (new_plot_exists) {
           # Try PNG first (sharp lines/text, often smaller for plots)
           tryCatch({
-            copy_plot_to_file(png, plot_file_png, width = 600, height = 400)
+            copy_screen_plot(png, plot_file_png, width = 600, height = 400)
             if (file.exists(plot_file_png) && file.info(plot_file_png)$size > 100) {
               plot_data <- base64encode(plot_file_png)
               plot_mime <- "image/png"
@@ -1878,26 +1906,21 @@ execute_code_in_session <- function(code, settings = NULL, agent_id = NULL,
       response$result <- summarize_result_value(result$value)
     }
 
-    # Include plot if available
-    # want_plot = TRUE is execute_r_with_plot asking explicitly, and always
-    # wins. Otherwise the session's plot_auto setting decides. When a plot was
-    # drawn but withheld, say so, so the agent knows it can ask for it.
-    send_plot <- isTRUE(want_plot) ||
-      isTRUE(tryCatch(load_claude_settings()$plot_auto, error = function(e) TRUE))
+    # Include plot if available (send_plot is settled above, before capture).
+    # When a plot was drawn but withheld, say so, so the agent knows it can
+    # ask for it.
     if (captured_plot && !is.null(plot_data)) {
-      if (send_plot) {
-        response$plot <- list(
-          data = plot_data,
-          mime_type = plot_mime
-        )
-      } else {
-        response$plot_available <- TRUE
-        response$output <- paste0(
-          response$output,
-          if (nzchar(response$output %||% "")) "\n" else "",
-          "[a plot was drawn; call execute_r_with_plot to see it]"
-        )
-      }
+      response$plot <- list(
+        data = plot_data,
+        mime_type = plot_mime
+      )
+    } else if (plot_withheld) {
+      response$plot_available <- TRUE
+      response$output <- paste0(
+        response$output,
+        if (nzchar(response$output %||% "")) "\n" else "",
+        "[a plot was drawn; call execute_r_with_plot to see it]"
+      )
     }
 
     # Flag if viewer content was captured (htmlwidgets)
@@ -1912,7 +1935,7 @@ execute_code_in_session <- function(code, settings = NULL, agent_id = NULL,
       agent_id = if (!is.null(agent_id)) agent_id else "unknown",
       code = code,
       success = TRUE,
-      has_plot = captured_plot
+      has_plot = captured_plot || plot_withheld
     )
     .claude_history_env$entries <- c(.claude_history_env$entries, list(history_entry))
     if (length(.claude_history_env$entries) > .claude_history_env$max_entries) {
