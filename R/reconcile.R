@@ -110,16 +110,39 @@ value_matches_corpus <- function(value, ulp, corpus_values) {
   any(abs(corpus_values - value) <= tol)
 }
 
+# Could any corpus value satisfy this threshold? A "< v" with v > 0 reads as
+# a p-value or another quantity that cannot be negative, so a negative
+# coefficient never satisfies "p < .001". A "> v" with 0 < v < 1 reads as a
+# p-value or a proportion, so numbers above 1 never satisfy "p > .05". The
+# 1e-12 lets an output that itself prints "< .001" satisfy "< .001".
+threshold_has_candidate <- function(value, dir, corpus_values) {
+  tol <- 1e-12
+  if (dir == "<") {
+    pool <- if (value > 0) corpus_values[corpus_values >= 0] else corpus_values
+    any(pool < value + tol)
+  } else {
+    pool <- if (value > 0 && value < 1) corpus_values[corpus_values <= 1] else corpus_values
+    any(pool > value - tol)
+  }
+}
+
 #' Reconcile every number in a document against source outputs
 #'
 #' Extracts every numeric token from a manuscript (or supplement) and checks
 #' each against the corpus of numbers found in the given source files (logs,
 #' generated tables, script output, CSVs). Matching respects the document's
 #' displayed precision: a document value of `5038.5` matches a source value
-#' of `5038.46`, and `0.967` matches `0.9668`. Thresholds like `< .001` are
-#' satisfied by any smaller source value; percents are also checked against
-#' their proportion form (flagged as scaled). Years (1900-2100, no decimals)
-#' are skipped by default.
+#' of `5038.46`, and `0.967` matches `0.9668`. Percents are also checked
+#' against their proportion form (flagged as scaled). Years (1900-2100, no
+#' decimals) are skipped by default.
+#'
+#' A threshold such as `p < .001` is never counted as matched on its own: the
+#' sweep cannot tell which test it belongs to, and some small number in the
+#' output (an intercept's p-value, a 0) would nearly always satisfy it. If a
+#' source value could satisfy it (non-negative for `<`, at most 1 for a `>`
+#' below 1), it is marked `threshold_check`; if none could, `unmatched`. Both
+#' must be adjudicated: for a threshold, recompute the test it is attached to
+#' and confirm the value is on the stated side.
 #'
 #' The full per-value registry is assigned to `values_registry` in the global
 #' environment so an audit can be gated on every row being accounted for.
@@ -128,8 +151,9 @@ value_matches_corpus <- function(value, ulp, corpus_values) {
 #'   are extracted cell-separated).
 #' @param sources Character vector of files whose numbers form the corpus.
 #' @param ignore_years Skip 4-digit integers in 1900-2100. Default TRUE.
-#' @param max_unmatched_shown Cap on unmatched values printed in the summary
-#'   (the registry always holds all of them). Default 100.
+#' @param max_unmatched_shown Cap on values to adjudicate (unmatched and
+#'   threshold_check) printed in the summary (the registry always holds all
+#'   of them). Default 100.
 #' @return The summary report as a character string (invisibly); the
 #'   `values_registry` data.frame is assigned to the global environment.
 #' @export
@@ -168,9 +192,10 @@ reconcile_values <- function(document, sources, ignore_years = TRUE,
         u == 1 && v >= 1900 && v <= 2100 && v == floor(v)) {
       status[i] <- "year_skipped"
     } else if (doc_nums$is_threshold[i]) {
-      ok <- if (doc_nums$threshold_dir[i] == "<") any(corpus < v + 1e-12)
-            else any(corpus > v - 1e-12)
-      status[i] <- if (ok) "threshold_ok" else "unmatched"
+      # Only a candidate: which test the threshold belongs to is settled by
+      # adjudication, never by the sweep.
+      ok <- threshold_has_candidate(v, doc_nums$threshold_dir[i], corpus)
+      status[i] <- if (ok) "threshold_check" else "unmatched"
     } else if (value_matches_corpus(v, u, corpus)) {
       status[i] <- "matched"
     } else if (doc_nums$is_percent[i] &&
@@ -196,33 +221,39 @@ reconcile_values <- function(document, sources, ignore_years = TRUE,
 
   n <- nrow(registry)
   counts <- table(factor(registry$status,
-                         levels = c("matched", "matched_scaled", "threshold_ok",
+                         levels = c("matched", "matched_scaled", "threshold_check",
                                     "unmatched", "year_skipped", "reference_meta")))
-  unmatched <- registry[registry$status == "unmatched", , drop = FALSE]
-  shown <- utils::head(unmatched, max_unmatched_shown)
+  pending <- registry[registry$status %in% c("unmatched", "threshold_check"), ,
+                      drop = FALSE]
+  shown <- utils::head(pending, max_unmatched_shown)
 
   report <- paste0(
     "=== VALUE RECONCILIATION ===\n",
     sprintf("Document: %s (%d numeric values)\n", basename(document), n),
     sprintf("Corpus: %d unique values from %d source file(s)\n",
             length(corpus), length(sources)),
-    sprintf("matched: %d | matched_scaled: %d | threshold_ok: %d | unmatched: %d | year_skipped: %d | reference_meta: %d\n",
-            counts["matched"], counts["matched_scaled"], counts["threshold_ok"],
+    sprintf("matched: %d | matched_scaled: %d | threshold_check: %d | unmatched: %d | year_skipped: %d | reference_meta: %d\n",
+            counts["matched"], counts["matched_scaled"], counts["threshold_check"],
             counts["unmatched"], counts["year_skipped"], counts["reference_meta"]),
     "\n'values_registry' has been assigned to the global environment.\n",
-    if (nrow(unmatched) == 0) {
+    if (nrow(pending) == 0) {
       "\nEvery non-year value is accounted for.\n"
     } else {
       paste0(
-        sprintf("\nUNMATCHED VALUES (%d%s) -- each must be adjudicated:\n",
-                nrow(unmatched),
-                if (nrow(unmatched) > nrow(shown))
-                  sprintf(", first %d shown", nrow(shown)) else ""),
-        paste(sprintf("  [id %d, line %d] %s :: %s",
-                      shown$value_id, shown$line, shown$raw, shown$context),
+        sprintf("\nVALUES TO ADJUDICATE (%d: %d unmatched, %d threshold_check%s):\n",
+                nrow(pending), as.integer(counts["unmatched"]),
+                as.integer(counts["threshold_check"]),
+                if (nrow(pending) > nrow(shown))
+                  sprintf("; first %d shown", nrow(shown)) else ""),
+        paste(sprintf("  [id %d, line %d, %s] %s :: %s",
+                      shown$value_id, shown$line, shown$status, shown$raw,
+                      shown$context),
               collapse = "\n"),
-        "\n\nFor each: recompute it, or mark why it cannot come from the sources",
-        "\n(e.g. citation year, DOI fragment, versioning). Record verdicts with:",
+        "\n\nunmatched: recompute it, or mark why it cannot come from the sources",
+        "\n(e.g. citation year, DOI fragment, versioning).",
+        "\nthreshold_check (e.g. p < .001): the sweep cannot tell which test it",
+        "\nbelongs to, so find that test, recompute its value, and confirm it is",
+        "\non the stated side. Record verdicts with:",
         "\n  values_registry$adjudicated[values_registry$value_id == ID] <- TRUE",
         "\n  values_registry$note[values_registry$value_id == ID] <- \"reason\"\n"
       )

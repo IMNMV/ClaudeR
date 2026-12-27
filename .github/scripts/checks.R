@@ -229,9 +229,37 @@ r <- tryCatch({
   reg <- get("values_registry", envir = .GlobalEnv)
   sum(reg$status == "unmatched") == 1 &&
     reg$raw[reg$status == "unmatched"] == "777.77" &&
-    any(reg$status == "year_skipped") && any(reg$status == "threshold_ok")
+    any(reg$status == "year_skipped") && any(reg$status == "threshold_check")
 }, error = function(e) conditionMessage(e))
 if (isTRUE(r)) pass("reconcile_values end-to-end: only planted value unmatched") else fail("reconcile e2e:", r)
+
+# A threshold is never accepted by the sweep alone. Field report: the
+# manuscript said p < .001, the real p was .42, and a negative coefficient
+# in the same output satisfied the old "any smaller number" rule. Negative
+# numbers can no longer satisfy "< v"; numbers above 1 can no longer satisfy
+# a "> v" below 1; and a threshold that some value could satisfy is still
+# only threshold_check, listed for adjudication, never accounted for.
+r <- tryCatch({
+  thr <- function(doc_lines, src_lines) {
+    doc <- tempfile(fileext = ".txt"); writeLines(doc_lines, doc)
+    src <- tempfile(fileext = ".txt"); writeLines(src_lines, src)
+    out <- capture.output(env$reconcile_values(doc, src))
+    list(reg = get("values_registry", envir = .GlobalEnv),
+         out = paste(out, collapse = "\n"))
+  }
+  a <- thr("The effect was significant, p < .001.",
+           c("estimate -0.35", "p.value 0.42"))
+  b <- thr("The effect was not significant, p > .05.",
+           c("estimate 1.85", "p.value 0.012"))
+  c3 <- thr("The effect was significant, p < .001.",
+            c("estimate 0.35", "p.value 0.00021"))
+  a$reg$status[a$reg$raw == "< .001"] == "unmatched" &&
+    b$reg$status[b$reg$raw == "> .05"] == "unmatched" &&
+    c3$reg$status[c3$reg$raw == "< .001"] == "threshold_check" &&
+    grepl("VALUES TO ADJUDICATE", c3$out) &&
+    !grepl("Every non-year value is accounted for", c3$out)
+}, error = function(e) conditionMessage(e))
+if (isTRUE(r)) pass("reconcile thresholds: negatives never satisfy p <, thresholds always adjudicated") else fail("reconcile thresholds:", r)
 
 # --- 9b. reconcile: reference-line quarantine + extractor-marker stripping ---
 r <- tryCatch({

@@ -19,8 +19,9 @@ are extracted cell-separated).}
 
 \item{ignore_years}{Skip 4-digit integers in 1900-2100. Default TRUE.}
 
-\item{max_unmatched_shown}{Cap on unmatched values printed in the summary
-(the registry always holds all of them). Default 100.}
+\item{max_unmatched_shown}{Cap on values to adjudicate (unmatched and
+threshold_check) printed in the summary (the registry always holds all
+of them). Default 100.}
 }
 \value{
 The summary report as a character string (invisibly); the
@@ -31,12 +32,19 @@ Extracts every numeric token from a manuscript (or supplement) and checks
 each against the corpus of numbers found in the given source files (logs,
 generated tables, script output, CSVs). Matching respects the document's
 displayed precision: a document value of `5038.5` matches a source value
-of `5038.46`, and `0.967` matches `0.9668`. Thresholds like `< .001` are
-satisfied by any smaller source value; percents are also checked against
-their proportion form (flagged as scaled). Years (1900-2100, no decimals)
-are skipped by default.
+of `5038.46`, and `0.967` matches `0.9668`. Percents are also checked
+against their proportion form (flagged as scaled). Years (1900-2100, no
+decimals) are skipped by default.
 }
 \details{
+A threshold such as `p < .001` is never counted as matched on its own: the
+sweep cannot tell which test it belongs to, and some small number in the
+output (an intercept's p-value, a 0) would nearly always satisfy it. If a
+source value could satisfy it (non-negative for `<`, at most 1 for a `>`
+below 1), it is marked `threshold_check`; if none could, `unmatched`. Both
+must be adjudicated: for a threshold, recompute the test it is attached to
+and confirm the value is on the stated side.
+
 The full per-value registry is assigned to `values_registry` in the global
 environment so an audit can be gated on every row being accounted for.
 }

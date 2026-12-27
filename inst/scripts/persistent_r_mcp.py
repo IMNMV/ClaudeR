@@ -2451,10 +2451,14 @@ def _all_tools() -> List[types.Tool]:
                 "numbers in the given source files (analysis logs, generated tables, script "
                 "outputs, CSVs). Matching respects displayed precision (5038.5 matches "
                 "5038.46; 0.967 matches 0.9668), handles commas, percents (also checked as "
-                "proportions), scientific notation, and thresholds like '< .001'. Assigns a "
+                "proportions), and scientific notation. A threshold like 'p < .001' is never "
+                "matched on its own, since the sweep cannot tell which test it belongs to: "
+                "it is marked 'threshold_check'. Assigns a "
                 "per-value 'values_registry' data.frame to the R global environment; every "
                 "'unmatched' row must then be adjudicated (recompute it with execute_r, or "
-                "record why it cannot come from the sources) before an audit may conclude. "
+                "record why it cannot come from the sources), and every 'threshold_check' "
+                "row too (recompute the test it is attached to and confirm the value is on "
+                "the stated side), before an audit may conclude. "
                 "Completeness by construction: do not rely on reading carefully."
             ),
             inputSchema={
